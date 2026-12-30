@@ -1,0 +1,38 @@
+name: transfer-source
+services:
+  app:
+    image: "${APP_IMAGE:-file-transfer:local}"
+    pull_policy: never
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${APP_PORT:-18088}:8080/tcp"
+    environment:
+      APP_DATA_PERMISSIONS: "${APP_DATA_PERMISSIONS:-private}"
+      APP_PORT: "${APP_PORT:-18088}"
+      APP_MODE: "${APP_MODE:-development}"
+      APP_ORIGINS: "${APP_ORIGINS:-}"
+      APP_CANONICAL: "${APP_CANONICAL:-}"
+      APP_SITE_DOMAIN: "${APP_SITE_DOMAIN:-}"
+      APP_STUN_SERVER: "${APP_STUN_SERVER:-}"
+      APP_TRUSTED_PROXY_IPS: "${APP_TRUSTED_PROXY_IPS:-127.0.0.1,::1}"
+    volumes:
+      - "${STATE_DIR:-state}:/data/state"
+      - "${RELAY_DIR:-relay}:/data/relay"
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    mem_limit: 256m
+    pids_limit: 100
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  state:
+  relay:

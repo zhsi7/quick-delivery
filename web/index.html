@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="{{.Lang}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<title>{{.Title}}</title>
+<meta name="description" content="{{.Description}}">
+{{if .Index}}
+<link rel="canonical" href="{{.Canonical}}">
+{{range .Alternate}}<link rel="alternate" hreflang="{{.Lang}}" href="{{.URL}}">
+{{end}}
+<meta property="og:type" content="website">
+<meta property="og:locale" content="{{.SocialLocale}}">
+<meta property="og:title" content="{{.Title}}">
+<meta property="og:description" content="{{.Description}}">
+<meta property="og:url" content="{{.Canonical}}">
+{{if .Schema}}<script type="application/ld+json">{{.Schema}}</script>{{end}}
+{{else}}<meta name="robots" content="noindex,nofollow">{{end}}
+<script type="module" src="/src/main.ts"></script>
+</head>
+<body>
+<header class="mast"><div class="wrap header">
+<a class="home-link" href="/"><img src="/favicon.svg" width="38" height="38" alt=""><span>{{index .Copy "homeLabel"}}</span></a>
+<div class="header-actions">
+<button type="button" class="button secondary" popovertarget="site-settings">{{index .Copy "settingsTitle"}}</button>
+<div id="site-settings" class="theme-pop" popover="auto" role="group" aria-label='{{index .Copy "settingsTitle"}}'>
+<div id="preferences"></div>
+<noscript><nav class="settings-languages" aria-label='{{index .Copy "lang"}}'>{{range .LanguageLinks}}<a href="{{.URL}}">{{.Lang}}</a>{{end}}</nav></noscript>
+</div>
+</div>
+</div></header>
+<div id="banner" class="global-banner" role="status" hidden></div>
+<main id="main" class="wrap" data-landing="{{.Landing}}">
+{{if .Landing}}
+<section class="hero">
+<div class="intro">
+<p class="intro-kicker"><img src="/favicon.svg" width="32" height="32" alt="">{{index .Copy "guestEntry"}}</p>
+<h1>{{index .Copy "title"}}</h1>
+<p>{{index .Copy "lead"}}</p>
+</div>
+<section id="entry" class="stage" aria-label='{{index .Copy "deliveryActions"}}'><div id="actions"></div></section>
+</section>
+<section id="room-history" class="room-history" aria-labelledby="history-heading"><h2 id="history-heading">{{index .Copy "roomHistory"}}</h2></section>
+<section id="how" class="details">
+<h2>{{index .Copy "stepsTitle"}}</h2>
+<div class="steps">
+<article><span class="step-icon" aria-hidden="true">＋</span><h3>{{index .Copy "step1"}}</h3><p>{{index .Copy "step1d"}}</p></article>
+<article><span class="step-icon" aria-hidden="true">⌘</span><h3>{{index .Copy "step2"}}</h3><p>{{index .Copy "step2d"}}</p></article>
+<article><span class="step-icon" aria-hidden="true">↗</span><h3>{{index .Copy "step3"}}</h3><p>{{index .Copy "step3d"}}</p></article>
+</div>
+</section>
+<section class="faq" aria-labelledby="faq-heading"><h2 id="faq-heading">{{index .Copy "faq"}}</h2>
+<details><summary>{{index .Copy "faq1"}}</summary><p>{{index .Copy "ans1"}}</p></details>
+<details><summary>{{index .Copy "faq2"}}</summary><p>{{index .Copy "ans2"}}</p></details>
+<details><summary>{{index .Copy "faq3"}}</summary><p>{{index .Copy "ans3"}}</p></details>
+</section>
+{{else}}
+<div id="app" class="workspace" data-screen="{{.Workspace}}" data-stun="{{.STUN}}">
+</div>
+{{end}}
+</main>
+</body>
+</html>
