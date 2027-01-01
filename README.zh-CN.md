@@ -49,7 +49,7 @@ docker run -d --name file-transfer --restart unless-stopped -p 127.0.0.1:18088:8
 > [!IMPORTANT]
 > 此示例只允许本机访问。要让手机或其他设备加入，请先[配置 HTTPS](#https-部署)。房间成员可查看临时密码，请使用独立密码，并将密码与邀请链接分开发送。
 
-需要固定版本时，将两条命令中的镜像名都改为 `wkcv5/quick-delivery:1.1.0`。如需改用 `18188` 端口，将端口参数替换为 `-p 127.0.0.1:18188:8080 -e APP_PORT=18188`。
+需要固定版本时，将两条命令中的镜像名都改为 `wkcv5/quick-delivery:1.11.0`。如需改用 `18188` 端口，将端口参数替换为 `-p 127.0.0.1:18188:8080 -e APP_PORT=18188`。
 
 ## 音视频通话
 
@@ -61,7 +61,7 @@ docker run -d --name file-transfer --restart unless-stopped -p 127.0.0.1:18088:8
 - **房间通话**　任何成员都可以独自发起全屏语音或视频通话，其他成员自愿加入。画面按当前人数自动平铺，支持 1 至 6 人。
 - **通话控制**　可将麦克风静音、开关摄像头、最小化回到聊天界面，或退出通话。房间关闭或到期时，通话随即结束。
 
-Quick Delivery 不录制通话。WebRTC 连接可能让其他参与者看到你的 IP 地址。多人通话使用网状连接，6 人同时在线时，每台设备可能要向另外 5 人分别发送音视频。上行带宽不足时可关闭视频。网络阻止直连时，请查看 [STUN 和 TURN 配置](#stun-和-turn)。
+Quick Delivery 不录制通话。WebRTC 连接可能让其他参与者看到你的 IP 地址。多人通话使用网状连接，6 人同时在线时，每台设备可能要向另外 5 人分别发送音视频。上行带宽不足时可关闭视频。通话默认优先走 P2P 直连，直连失败时自动回退到已配置的 TURN 服务器中继；连接中断时会自动尝试 ICE 重连。手机流量或对称型 NAT 网络建议在 [STUN 和 TURN 配置](#stun-和-turn) 中配置 TURN，确保回退中继可用。
 
 ## 默认限制与计量方式
 
@@ -126,7 +126,7 @@ git clone https://github.com/zhsi7/quick-delivery.git transfer
 cd transfer
 ```
 
-**使用预构建镜像。** 复制 [.env.example](.env.example) 为 `.env`，设置 `APP_IMAGE=wkcv5/quick-delivery:1.1.0`。项目默认不自动拉取镜像，请显式执行拉取命令。
+**使用预构建镜像。** 复制 [.env.example](.env.example) 为 `.env`，设置 `APP_IMAGE=wkcv5/quick-delivery:1.11.0`。项目默认不自动拉取镜像，请显式执行拉取命令。
 
 ```sh
 docker compose config --quiet
@@ -192,17 +192,37 @@ RELAY_DIR=./data/relay
 
 ## STUN 和 TURN
 
-默认不使用外部 STUN 和 TURN 服务。在 `.env` 中按需配置后，重新创建容器。
+语音和视频通话使用 `iceTransportPolicy: "all"`。浏览器优先尝试 `host` 和 `srflx` 直连候选地址，只有直连候选对全部无法连通时，才通过 TURN 服务器中继音视频。连接中断或失败时，主叫方会自动发起 ICE 重启（重新交换 offer/answer 与候选地址）恢复通话。
 
 | 配置 | 作用 |
 | --- | --- |
-| `APP_STUN_SERVER` | 通话和直连文件可共用一个公共 STUN 服务。格式为 `主机名:端口` 或 `[IPv6]:端口`。浏览器会收到此值，请勿包含协议前缀或凭据 |
-| `APP_TURN_URLS` | 仅用于通话，多个地址用英文逗号分隔。例如 `turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349?transport=tcp`，使用时替换为自己的地址 |
-| `APP_TURN_SECRET` | 与 `APP_TURN_URLS` 一起配置。使用至少 24 字节的随机共享密钥，与 coturn 的 REST 鉴权配置保持一致 |
+| `APP_STUN_SERVER` | 可选的自定义公共 STUN 地址，格式为 `主机名:端口` 或 `[IPv6]:端口`，不含协议前缀和凭据。留空时通话默认使用 `stun.cloudflare.com:3478`。直连文件页面只有显式填写此值时才启用 STUN |
+| `APP_TURN_URLS` | 仅用于通话的 TURN 地址，多个地址用英文逗号分隔。建议同时配置 UDP、TCP 和 TLS 地址以提高连通率，例如 `turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp,turns:turn.example.com:5349?transport=tcp`（最多 8 个地址） |
+| `APP_TURN_SECRET` | 与 `APP_TURN_URLS` 一起配置。使用至少 24 字节的私有随机密钥，与 coturn 的 `static-auth-secret` 完全一致 |
 
-在 coturn 中启用 `use-auth-secret`，将 `static-auth-secret` 设为与 `APP_TURN_SECRET` 相同的值。共享密钥只保存在服务端，请勿写入 URL、前端代码或版本库。只有通过身份验证的中继房间成员能收到临时 TURN 凭据。TURN 服务商可能对通话中转流量单独收费。
+手机流量（运营商 CGNAT）或对称型 NAT 环境下，仅靠 STUN 打洞经常失败，强烈建议配置 TURN 中继。在 `.env` 中填写后，重新创建容器即可生效。
 
-直连文件不走 TURN。若配置 STUN 后仍受 NAT 或防火墙阻挡，可另建中继聊天房间，按中继文件大小限制发送。
+自建 coturn 中继时，开启 `use-auth-secret`，并把 `static-auth-secret` 设为与 `APP_TURN_SECRET` 完全相同的字符串。最小化 `turnserver.conf` 示例（请把 IP、域名与证书路径换成你自己的）：
+
+```ini
+listening-port=3478
+tls-listening-port=5349
+min-port=49152
+max-port=49252
+realm=turn.example.com
+use-auth-secret
+static-auth-secret=replace-with-your-private-random-secret-48chars
+fingerprint
+external-ip=203.0.113.10
+cert=/path/to/fullchain.pem
+pkey=/path/to/privkey.pem
+```
+
+如果服务器位于云厂商 1:1 NAT 后面（网卡上是内网 IP），请将 `external-ip` 写成 `公网IP/内网IP`，确保中继候选地址对外宣告的是公网 IP。同时要在云安全组和主机防火墙（如 ufw）中放行 UDP/TCP `3478`、使用 `turns:` 时的 TCP `5349`，以及 UDP `49152-49252` 中继端口段。
+
+只有通过身份验证的中继房间成员能收到按成员生成、随房间到期的临时 TURN 凭据（HMAC-SHA1）。共享密钥只保存在服务端，绝不会写进镜像或前端代码。TURN 媒体字节由你的 coturn 进程转发，不计入本站文件传输配额，但会消耗服务器本身的带宽（TURN 服务商也可能单独计费）。
+
+直连文件不走 TURN。若直连文件受 NAT 或防火墙阻挡，可另建中继聊天房间，按中继文件大小限制发送。
 
 ## 开发与验证
 

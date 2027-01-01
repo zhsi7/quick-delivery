@@ -177,12 +177,12 @@ export class Conference {
     this.queue(peer,async()=>{
       const pc=peer.pc;
       if(data.kind==="ice"){
-        if(pc.remoteDescription)await pc.addIceCandidate(data.candidate);
+        if(pc.remoteDescription)await pc.addIceCandidate(data.candidate).catch(()=>{});
         else if(peer.pending.length<64)peer.pending.push(data.candidate);
         return;
       }
       await pc.setRemoteDescription({type:data.kind,sdp:data.sdp});
-      for(const candidate of peer.pending.splice(0))await pc.addIceCandidate(candidate);
+      for(const candidate of peer.pending.splice(0))await pc.addIceCandidate(candidate).catch(()=>{});
       if(data.kind==="offer"){
         await pc.setLocalDescription(await pc.createAnswer());
         this.emit({kind:"answer",sdp:pc.localDescription!.sdp},from);
@@ -196,7 +196,7 @@ export class Conference {
     const index=ids.indexOf(this.self);
     ids.forEach((id,i)=>{
       if(id===this.self || this.peers.has(id))return;
-      const pc=new RTCPeerConnection({iceServers:this.iceServers});
+      const pc=new RTCPeerConnection({iceServers:this.iceServers,iceTransportPolicy:"all"});
       const peer:Peer={pc,stream:new MediaStream(),audio:new Audio(),pending:[],chain:Promise.resolve()};
       this.peers.set(id,peer);
       for(const t of this.stream!.getTracks())pc.addTrack(t,this.stream!);
@@ -214,15 +214,16 @@ export class Conference {
       pc.onconnectionstatechange=()=>{
         if(this.peers.get(id)!==peer)return;
         this.render();
-        if(pc.connectionState==="connected")clearTimeout(peer.retry);
+        if(pc.connectionState==="connected"){clearTimeout(peer.retry);return;}
         if(pc.connectionState==="failed" || pc.connectionState==="disconnected"){
           clearTimeout(peer.retry);
           peer.retry=window.setTimeout(()=>{
-            if(this.peers.get(id)===peer&&pc.connectionState!=="connected"){
-              if(index<i)this.offer(peer,id,true);
-              this.error("callDropped");
-            }
-          },8000);
+            if(this.peers.get(id)!==peer||pc.connectionState==="connected")return;
+            if(index<i)this.offer(peer,id,true);
+            peer.retry=window.setTimeout(()=>{
+              if(this.peers.get(id)===peer&&pc.connectionState!=="connected")this.error("callDropped");
+            },12000);
+          },6000);
         }
       };
       // The earlier member offers. Both browsers see the same ordered roster.
@@ -232,6 +233,7 @@ export class Conference {
 
   private offer(p:Peer,id:string,iceRestart:boolean){
     this.queue(p,async()=>{
+      if(p.pc.signalingState!=="stable")return;
       const offer=await p.pc.createOffer({iceRestart});
       await p.pc.setLocalDescription(offer);
       if(this.peers.get(id)===p)this.emit({kind:"offer",sdp:p.pc.localDescription!.sdp},id);

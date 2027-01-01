@@ -167,7 +167,7 @@ func (a *app) handleCall(r *room, m *member, ch chan []byte, msg notice, d callD
 			}
 		}
 	case "offer":
-		if !caller || c.phase != accepted {
+		if !caller || (c.phase != accepted && c.phase != offered && c.phase != connected) {
 			return
 		}
 		c.phase = offered

@@ -49,7 +49,7 @@ docker run -d --name file-transfer --restart unless-stopped -p 127.0.0.1:18088:8
 > [!IMPORTANT]
 > The example listens on the host's loopback address. To join from a phone or another machine, set up [HTTPS](#https-deployment) first. Room members can view the room password. Choose a unique one and send it separately from the invite.
 
-Use `wkcv5/quick-delivery:1.1.0` in both commands to pin this release. To change the local port to `18188`, replace the port option with `-p 127.0.0.1:18188:8080 -e APP_PORT=18188`.
+Use `wkcv5/quick-delivery:1.11.0` in both commands to pin this release. To change the local port to `18188`, replace the port option with `-p 127.0.0.1:18188:8080 -e APP_PORT=18188`.
 
 ## Voice and video calls
 
@@ -61,7 +61,7 @@ Calls require a secure browser context. Open a relay chat room over HTTPS or use
 - **Room call.** Any member can start a full-screen voice or video call alone. Other members join when ready. The layout adapts to one through six participants.
 - **During a call.** Mute your microphone, switch the camera on or off, minimize the call to chat or leave. Closing the room or reaching its expiry ends the call.
 
-Quick Delivery does not record calls. WebRTC connections can reveal your IP address to other participants. In a six-person call, each browser can send media to five peers in a mesh. Switch off video if upload bandwidth is limited. See [STUN and TURN](#stun-and-turn) for networks that block direct connections.
+Quick Delivery does not record calls. WebRTC connections can reveal your IP address to other participants. In a six-person call, each browser can send media to five peers in a mesh. Switch off video if upload bandwidth is limited. Calls prefer direct P2P connections and automatically fall back to the configured TURN relay when direct paths fail, with ICE restart recovery on connection drops. For mobile or symmetric NAT networks, configure [TURN](#stun-and-turn) so that fallback has a relay to use.
 
 ## Default limits
 
@@ -126,7 +126,7 @@ git clone https://github.com/zhsi7/quick-delivery.git transfer
 cd transfer
 ```
 
-**Run the published image.** Copy [.env.example](.env.example) to `.env`. Set `APP_IMAGE=wkcv5/quick-delivery:1.1.0`. The Compose file disables automatic pulls, so pull the image explicitly.
+**Run the published image.** Copy [.env.example](.env.example) to `.env`. Set `APP_IMAGE=wkcv5/quick-delivery:1.11.0`. The Compose file disables automatic pulls, so pull the image explicitly.
 
 ```sh
 docker compose config --quiet
@@ -197,17 +197,37 @@ New-Item -ItemType Directory -Force -Path .\data\state,.\data\relay
 
 ## STUN and TURN
 
-External STUN and TURN are off by default. Set these options in `.env` and recreate the container to apply them.
+Voice and video calls use `iceTransportPolicy: "all"`. Browsers try direct `host` and `srflx` candidates first and only send media through a TURN relay when direct candidate pairs cannot connect. If a connection drops or fails, the caller performs an ICE restart (fresh offer/answer and candidates) to recover.
 
 | Setting | Purpose |
 | --- | --- |
-| `APP_STUN_SERVER` | Optional public endpoint for calls and direct files. Use `host:port` or `[IPv6]:port`. Browsers receive this value. Omit URL schemes and credentials. |
-| `APP_TURN_URLS` | Optional comma-separated TURN endpoints for calls only, such as `turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349?transport=tcp`. Replace the hosts with your own. |
-| `APP_TURN_SECRET` | Set together with `APP_TURN_URLS`. Use the same private random secret of at least 24 bytes as your coturn REST configuration. |
+| `APP_STUN_SERVER` | Optional custom public STUN endpoint (`host:port` or `[IPv6]:port`, no scheme or credentials). When empty, calls use `stun.cloudflare.com:3478` by default. Direct file transfer pages only enable STUN when this setting is explicitly provided. |
+| `APP_TURN_URLS` | Optional comma-separated TURN endpoints for calls only. Combine UDP, TCP and TLS endpoints for best reachability, such as `turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp,turns:turn.example.com:5349?transport=tcp` (up to 8 URLs). |
+| `APP_TURN_SECRET` | Set together with `APP_TURN_URLS`. Use the same private random secret of at least 24 bytes as your coturn `static-auth-secret`. |
 
-Enable `use-auth-secret` on coturn and match its `static-auth-secret` to `APP_TURN_SECRET`. Keep the secret out of URLs, client code and version control. Only authenticated relay room members receive temporary TURN credentials. The shared secret stays on the servers. Your TURN provider may charge separately for relayed media.
+TURN is strongly recommended on mobile carrier networks and symmetric NAT, where STUN-only calls often cannot connect. Set these options in `.env` and recreate the container to apply them.
 
-Direct file transfers never use TURN. If a firewall or NAT prevents pairing even with STUN, create a relay chat room to transfer the file within the relay limits.
+To run your own coturn relay on a public server, enable `use-auth-secret` and set `static-auth-secret` to the exact `APP_TURN_SECRET` string. A minimal `turnserver.conf` looks like this (replace the IPs, realm and certificate paths with your own):
+
+```ini
+listening-port=3478
+tls-listening-port=5349
+min-port=49152
+max-port=49252
+realm=turn.example.com
+use-auth-secret
+static-auth-secret=replace-with-your-private-random-secret-48chars
+fingerprint
+external-ip=203.0.113.10
+cert=/path/to/fullchain.pem
+pkey=/path/to/privkey.pem
+```
+
+If the server sits behind 1:1 NAT (for example, a cloud VM whose network card has a private IP), use `external-ip=<public-ip>/<private-ip>` so relay candidates advertise the public IP. Allow UDP and TCP `3478`, TCP `5349` when using `turns:`, and UDP `49152-49252` in both the cloud security group and the host firewall.
+
+Only authenticated relay room members receive temporary per-member TURN credentials derived with HMAC-SHA1. The shared secret never leaves the server and is never embedded in images or client code. TURN media bytes are handled by your coturn process and are not metered against the app's file transfer quota, but your server's bandwidth charges apply. Your TURN provider may charge separately for relayed media.
+
+Direct file transfers never use TURN. If a firewall or NAT prevents direct file pairing, create a relay chat room to transfer the file within the relay limits.
 
 ## Development
 

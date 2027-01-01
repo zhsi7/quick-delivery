@@ -34,6 +34,7 @@ type Session = {
   videoStream: MediaStream;
   pendingIce: RTCIceCandidateInit[];
   remoteReady: boolean;
+  iceRestarts: number;
   muted: boolean;
   cameraOff: boolean;
   minimized: boolean;
@@ -230,6 +231,7 @@ export class Calls {
   private toastTimers = new Set<number>();
   private tickTimer?: number;
   private reconnectTimer?: number;
+  private restartTimer?: number;
   private ringTimer?: number;
   private audioCtx?: AudioContext;
 
@@ -403,6 +405,7 @@ export class Calls {
         videoStream: new MediaStream(),
         pendingIce: [],
         remoteReady: false,
+        iceRestarts: 0,
         muted: false,
         cameraOff: false,
         minimized: false,
@@ -434,41 +437,26 @@ export class Calls {
           this.finish(s, "signalFailed", "error", "end");
           return;
         }
-        this.enqueue(s, async () => {
-          const pc = s.pc;
-          if (!pc || this.call !== s) return;
-          const offer = await pc.createOffer();
-          if (this.call !== s || s.pc !== pc) return;
-          await pc.setLocalDescription(offer);
-          if (this.call !== s || s.pc !== pc) return;
-          const sdp = pc.localDescription?.sdp || offer.sdp || "";
-          if (!sdp || !this.sendFor(s, { kind: "offer", sdp })) {
-            this.finish(s, "sendFailed", "error", "end");
-            return;
-          }
-        });
+        this.sendOffer(s, false);
         return;
 
       case "offer":
         if (s.role !== "callee" || !s.pc) return;
         this.enqueue(s, async () => {
           const pc = s.pc;
-          if (!pc || this.call !== s || s.pc !== pc) return;
-          if (!s.remoteReady) {
-            await pc.setRemoteDescription({ type: "offer", sdp: signal.sdp });
-            if (this.call !== s || s.pc !== pc) return;
-            s.remoteReady = true;
-            await this.flushIce(s);
-            if (this.call !== s || s.pc !== pc) return;
-            const answer = await pc.createAnswer();
-            if (this.call !== s || s.pc !== pc) return;
-            await pc.setLocalDescription(answer);
-            if (this.call !== s || s.pc !== pc) return;
-            const sdp = pc.localDescription?.sdp || answer.sdp || "";
-            if (!sdp || !this.sendFor(s, { kind: "answer", sdp })) {
-              this.finish(s, "sendFailed", "error", "end");
-              return;
-            }
+          if (!pc || this.call !== s || s.pc !== pc || pc.signalingState !== "stable") return;
+          await pc.setRemoteDescription({ type: "offer", sdp: signal.sdp });
+          if (this.call !== s || s.pc !== pc) return;
+          s.remoteReady = true;
+          await this.flushIce(s);
+          if (this.call !== s || s.pc !== pc) return;
+          const answer = await pc.createAnswer();
+          if (this.call !== s || s.pc !== pc) return;
+          await pc.setLocalDescription(answer);
+          if (this.call !== s || s.pc !== pc) return;
+          const sdp = pc.localDescription?.sdp || answer.sdp || "";
+          if (!sdp || !this.sendFor(s, { kind: "answer", sdp })) {
+            this.finish(s, "sendFailed", "error", "end");
           }
         });
         return;
@@ -477,7 +465,7 @@ export class Calls {
         if (s.role !== "caller" || !s.pc) return;
         this.enqueue(s, async () => {
           const pc = s.pc;
-          if (!pc || this.call !== s || s.pc !== pc || s.remoteReady) return;
+          if (!pc || this.call !== s || s.pc !== pc || pc.signalingState !== "have-local-offer") return;
           await pc.setRemoteDescription({ type: "answer", sdp: signal.sdp });
           if (this.call !== s || s.pc !== pc) return;
           s.remoteReady = true;
@@ -526,8 +514,7 @@ export class Calls {
     this.stopRing();
     if (this.tickTimer !== undefined) window.clearInterval(this.tickTimer);
     this.tickTimer = undefined;
-    if (this.reconnectTimer !== undefined) window.clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = undefined;
+    this.clearReconnectTimer();
     for (const id of this.toastTimers) window.clearTimeout(id);
     this.toastTimers.clear();
     window.removeEventListener("pagehide", this.onPageHide);
@@ -586,6 +573,7 @@ export class Calls {
       videoStream: new MediaStream(),
       pendingIce: [],
       remoteReady: false,
+      iceRestarts: 0,
       muted: false,
       cameraOff: false,
       minimized: false,
@@ -696,7 +684,7 @@ export class Calls {
   private setupPc(s: Session): void {
     const stream = s.stream;
     if (!stream) throw new Error("no local stream");
-    const pc = new RTCPeerConnection({ iceServers: this.iceServers });
+    const pc = new RTCPeerConnection({ iceServers: this.iceServers, iceTransportPolicy: "all" });
     s.pc = pc;
     for (const track of stream.getTracks()) pc.addTrack(track, stream);
     pc.onicecandidate = (event) => {
@@ -774,7 +762,7 @@ export class Calls {
         s.reconnecting = true;
         this.renderStatusOnly();
         if (this.reconnectTimer === undefined) {
-          const grace = cs === "failed" || ics === "failed" ? 7000 : 10000;
+          const grace = cs === "failed" || ics === "failed" ? 20000 : 22000;
           this.reconnectTimer = window.setTimeout(() => {
             this.reconnectTimer = undefined;
             if (this.call !== s || this.destroyed) return;
@@ -786,13 +774,39 @@ export class Calls {
               this.finish(s, "callDropped", "error", "end");
             }
           }, grace);
+          if (s.role === "caller" && s.pc?.remoteDescription && s.iceRestarts < 6) {
+            this.restartTimer = window.setTimeout(() => {
+              this.restartTimer = undefined;
+              if (this.call !== s || this.destroyed || !s.pc) return;
+              const cNow = s.pc.connectionState;
+              const iNow = s.pc.iceConnectionState;
+              if (cNow === "connected" || iNow === "connected" || iNow === "completed") {
+                this.markConnected(s);
+                return;
+              }
+              s.iceRestarts++;
+              this.sendOffer(s, true);
+            }, 3000);
+          }
         }
-      } else if (s.reconnecting) {
-        s.reconnecting = false;
-        this.clearReconnectTimer();
-        this.renderStatusOnly();
       }
     }
+  }
+
+  private sendOffer(s: Session, iceRestart: boolean): void {
+    if (s.role !== "caller") return;
+    this.enqueue(s, async () => {
+      const pc = s.pc;
+      if (!pc || this.call !== s || s.pc !== pc || pc.signalingState !== "stable") return;
+      const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+      if (this.call !== s || s.pc !== pc) return;
+      await pc.setLocalDescription(offer);
+      if (this.call !== s || s.pc !== pc) return;
+      const sdp = pc.localDescription?.sdp || offer.sdp || "";
+      if (!sdp || !this.sendFor(s, { kind: "offer", sdp })) {
+        this.finish(s, "sendFailed", "error", "end");
+      }
+    });
   }
 
   private markConnected(s: Session): void {
@@ -814,6 +828,10 @@ export class Calls {
     if (this.reconnectTimer !== undefined) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
+    }
+    if (this.restartTimer !== undefined) {
+      window.clearTimeout(this.restartTimer);
+      this.restartTimer = undefined;
     }
   }
 

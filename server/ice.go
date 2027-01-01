@@ -47,10 +47,12 @@ func loadTURN() (*turnConfig, error) {
 }
 
 func (a *app) callServers(r *room, m *member) []iceServer {
-	servers := []iceServer{}
-	if a.stunServer != "" {
-		servers = append(servers, iceServer{URLs: []string{"stun:" + a.stunServer}})
+	// Calls prefer direct host/srflx candidates and fall back to TURN relay when configured.
+	stun := a.stunServer
+	if stun == "" {
+		stun = "stun.cloudflare.com:3478"
 	}
+	servers := []iceServer{{URLs: []string{"stun:" + stun}}}
 	if a.turn != nil {
 		// coturn REST credentials expire shortly after this room. Never send the shared secret.
 		username := strconv.FormatInt(r.expires.Add(time.Minute).Unix(), 10) + ":" + m.id
