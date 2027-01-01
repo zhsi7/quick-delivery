@@ -1,12 +1,14 @@
 package main
 
 import (
+	"errors"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestBillingResetBeijingMidnight(t *testing.T) {
-	boundary := time.Date(2026, time.January, 4, 0, 0, 0, 0, billingZone)
+	boundary := time.Date(2026, time.January, 1, 0, 0, 0, 0, billingZone)
 	for _, tc := range []struct {
 		now   time.Time
 		key   string
@@ -50,7 +52,7 @@ func TestTrafficThresholdsAndForcedRoomClosure(t *testing.T) {
 	}
 	seed(1600*gb-1, 400*gb+1)
 	assertLimits(40*mb, 80*mb, false)
-	a.schedule(time.Now())
+	a.enforceTraffic(time.Now())
 	if len(a.rooms) != 2 {
 		t.Fatal("traffic reservations alone closed rooms")
 	}
@@ -67,7 +69,7 @@ func TestTrafficThresholdsAndForcedRoomClosure(t *testing.T) {
 		t.Fatal("10 MB combined cap not enforced", got)
 	}
 	seed(2000*gb, 10*mb)
-	a.schedule(time.Now())
+	a.enforceTraffic(time.Now())
 	if len(a.rooms) != 0 || len(a.files) != 0 {
 		t.Fatal("exhausting traffic did not clear rooms and files")
 	}
@@ -93,5 +95,108 @@ func TestBillingShortMonths(t *testing.T) {
 	}
 	if start, reset := policy.period(feb); !start.Equal(feb) || !reset.Equal(mar) {
 		t.Fatalf("incorrect window after shorter-month reset %v -> %v", start, reset)
+	}
+}
+
+func TestConfiguredTrafficBudget(t *testing.T) {
+	t.Setenv("APP_MONTHLY_TRAFFIC_GB", "1")
+	t.Setenv("APP_TRAFFIC_RESET_DAY", "31")
+	a, clientFor := fixture(t)
+	client := clientFor("one.test")
+	charge := func(n int64) {
+		t.Helper()
+		r, err := a.reserve(n)
+		if err != nil || !a.settle(r, n) {
+			t.Fatalf("could not charge %d bytes: %v", n, err)
+		}
+	}
+	charge(800*mb - 1)
+	if s := client.json(t, "GET", "/api/status", nil, 200); s["trafficReduced"] != false || s["limit"] != float64(40*mb) {
+		t.Fatal("premature reduction", s)
+	}
+	charge(1)
+	if s := client.json(t, "GET", "/api/status", nil, 200); s["trafficReduced"] != true || s["limit"] != float64(5*mb) {
+		t.Fatal("missing reduction at 80 percent", s)
+	}
+	if _, err := a.reserve(200*mb + 1); !errors.Is(err, errBandwidth) {
+		t.Fatal("reservation exceeded the configured quota", err)
+	}
+	charge(200 * mb)
+	if a.trafficBlock(time.Now()) != "trafficExhausted" {
+		t.Fatal("configured quota was not enforced")
+	}
+	if err := a.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("APP_MONTHLY_TRAFFIC_GB", "2")
+	restarted, err := newApp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.db.Close()
+	current, err := restarted.monthlyTraffic(time.Now())
+	if err != nil || current.Used != gb || current.Remaining != gb || current.Reduced || current.Exhausted {
+		t.Fatalf("quota edit changed usage: %+v %v", current, err)
+	}
+	reset := current.ResetAt.In(billingZone)
+	if reset.AddDate(0, 0, 1).Day() != 1 || reset.Hour() != 0 || reset.Minute() != 0 {
+		t.Fatalf("expected reset at local midnight on the last day: %v", reset)
+	}
+}
+
+func TestBillingUpgradeAndRepeatedScheduleChanges(t *testing.T) {
+	a, _ := fixture(t)
+	// A day-4 installation still bills January 2 against December.
+	_, err := a.db.Exec("DELETE FROM preferences WHERE name='traffic_schedule'; INSERT OR REPLACE INTO traffic VALUES('cycle:2030-12',500,23),('cycle:2031-01',900,0)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2031, time.January, 2, 12, 0, 0, 0, billingZone)
+	check := func(day int, reset time.Time) {
+		t.Helper()
+		a.config.Billing.ResetDay = day
+		if err := a.migrateBilling(now); err != nil {
+			t.Fatal(err)
+		}
+		state, err := a.monthlyTraffic(now)
+		if err != nil || state.Used != 500 || state.Reserved != 23 || !state.ResetAt.Equal(reset) {
+			t.Fatalf("lost current usage or wrong reset for day %d: %+v %v", day, state, err)
+		}
+	}
+	check(1, time.Date(2031, time.February, 1, 0, 0, 0, 0, billingZone))
+	check(12, time.Date(2031, time.January, 12, 0, 0, 0, 0, billingZone))
+	reset := time.Date(2031, time.January, 7, 0, 0, 0, 0, billingZone)
+	check(7, reset)
+	check(7, reset)
+	fresh, err := a.monthlyTraffic(reset)
+	if err != nil || fresh.Used != 0 || fresh.Reserved != 0 || !fresh.ResetAt.Equal(reset.AddDate(0, 1, 0)) {
+		t.Fatalf("expected a fresh window at the new boundary: %+v %v", fresh, err)
+	}
+	history, err := a.quotaUse("cycle:2031-01")
+	if err != nil || history.Used != 900 {
+		t.Fatal("schedule change overwrote history", history, err)
+	}
+}
+
+func TestBillingConfigurationBounds(t *testing.T) {
+	t.Setenv("APP_MONTHLY_TRAFFIC_GB", "9000000")
+	t.Setenv("APP_TRAFFIC_RESET_DAY", "31")
+	a, _ := fixture(t)
+	state, err := a.monthlyTraffic(time.Now())
+	if err != nil || state.Remaining != 9_000_000*gb || state.Reduced {
+		t.Fatalf("invalid maximum quota: %+v %v", state, err)
+	}
+	for key, values := range map[string][]string{
+		"APP_MONTHLY_TRAFFIC_GB": {"0", "-1", "9000001", "0.1", "10GB", "18446744073709551616"},
+		"APP_TRAFFIC_RESET_DAY":  {"0", "-1", "32", "1.5", "abc"},
+	} {
+		for _, value := range values {
+			t.Run(key+"="+value, func(t *testing.T) {
+				t.Setenv(key, value)
+				if err := a.initDB(); err == nil || !strings.Contains(err.Error(), key) {
+					t.Fatalf("invalid setting should fail startup and identify its name: %v", err)
+				}
+			})
+		}
 	}
 }

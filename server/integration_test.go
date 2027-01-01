@@ -60,7 +60,7 @@ func fixture(t *testing.T) (*app, func(string) *client) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { a.db.Close(); ioLimiters.Delete(a) })
+	t.Cleanup(func() { a.db.Close() })
 	h := a.routes()
 	return a, func(host string) *client { return &client{host: host, cookie: map[string]*http.Cookie{}, handler: h} }
 }
@@ -191,7 +191,6 @@ func TestRoomCapacityAndExpiry(t *testing.T) {
 
 func TestRelayUploadAdmissionAndExpiry(t *testing.T) {
 	a, newClient := fixture(t)
-	a.config.Slots = 1
 	one, two := newClient("one.test"), newClient("two.test")
 	room := one.json(t, "POST", "/api/rooms", map[string]string{"password": testRoomPassword, "name": "Sender"}, 201)
 	guest := two.json(t, "POST", "/api/join", map[string]string{"password": testRoomPassword, "code": room["code"].(string), "name": "Receiver"}, 200)

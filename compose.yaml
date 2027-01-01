@@ -8,6 +8,10 @@ services:
     ports:
       - "127.0.0.1:${APP_PORT:-18088}:8080/tcp"
     environment:
+      APP_MONTHLY_TRAFFIC_GB: "${APP_MONTHLY_TRAFFIC_GB:-2000}"
+      APP_TRAFFIC_RESET_DAY: "${APP_TRAFFIC_RESET_DAY:-1}"
+      APP_TURN_URLS: "${APP_TURN_URLS:-}"
+      APP_TURN_SECRET: "${APP_TURN_SECRET:-}"
       APP_DATA_PERMISSIONS: "${APP_DATA_PERMISSIONS:-private}"
       APP_PORT: "${APP_PORT:-18088}"
       APP_MODE: "${APP_MODE:-development}"

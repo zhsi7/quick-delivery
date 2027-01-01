@@ -1,21 +1,21 @@
 <p align="center">
   <img src="web/public/favicon.svg" width="64" height="64" alt="">
 </p>
-<h1 align="center">Self-hosted file transfer and temporary chat</h1>
+<h1 align="center">Quick Delivery · File transfer, chat and calls</h1>
 <p align="center">
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://hub.docker.com/r/wkcv5/quick-delivery">Docker Hub</a> · <a href="LICENSE">MIT</a>
 </p>
 
-Move files between a phone and a computer, share a link or start a short conversation. Create a room in your browser and invite someone with a QR code or a six-character code. They enter the room password to join. No accounts or client installation required.
+Self-host a temporary room to send files, chat or make voice and video calls. Create a room in your browser and invite someone with a QR code or a six-character code. They enter the room password to join. No accounts or client installation required.
 
 | Choose a room | Participants | Where the data goes |
 | --- | --- | --- |
-| **Relay chat** for messages, links and attachments | Up to 6, including the host | The server holds messages in memory and stores files temporarily. Select an online recipient for each send. |
+| **Relay chat** for messages, files and calls | Up to 6, including the host | Choose an online contact for messages, links, attachments or a private call. The server keeps messages in memory and files on disk temporarily. Room calls are open to members who choose to join. |
 | **Direct transfer** for files only | 2 devices | The browsers use a WebSocket for signaling. WebRTC carries the file between browsers. A failed connection never switches to relay automatically. |
 
 One Linux container serves the web UI and runs the Go backend with embedded SQLite. The interface supports English, Chinese, French, Japanese and Russian, with light and dark themes.
 
-[Quick start](#quick-start) · [Limits](#default-limits) · [Compose](#docker-compose) · [Storage](#storage-and-backups) · [HTTPS](#https-deployment) · [Development](#development)
+[Quick start](#quick-start) · [Calls](#voice-and-video-calls) · [Limits](#default-limits) · [Quota](#monthly-traffic-settings) · [Compose](#docker-compose) · [Storage](#storage-and-backups) · [HTTPS](#https-deployment) · [Development](#development) · [Changes](CHANGELOG.md)
 
 ## Quick start
 
@@ -49,7 +49,19 @@ docker run -d --name file-transfer --restart unless-stopped -p 127.0.0.1:18088:8
 > [!IMPORTANT]
 > The example listens on the host's loopback address. To join from a phone or another machine, set up [HTTPS](#https-deployment) first. Room members can view the room password. Choose a unique one and send it separately from the invite.
 
-Use `wkcv5/quick-delivery:1.0.0` in both commands to pin this release. To change the local port to `18188`, replace the port option with `-p 127.0.0.1:18188:8080 -e APP_PORT=18188`.
+Use `wkcv5/quick-delivery:1.1.0` in both commands to pin this release. To change the local port to `18188`, replace the port option with `-p 127.0.0.1:18188:8080 -e APP_PORT=18188`.
+
+## Voice and video calls
+
+Choose **Chat** during any call to send messages and files to a selected online contact. Closing the chat panel returns you to the call.
+
+Calls require a secure browser context. Open a relay chat room over HTTPS or use the loopback address in the quick start for local testing. Allow microphone access for audio and camera access for video.
+
+- **Private call.** Select an online contact in chat, choose voice or video and wait for the other person to accept.
+- **Room call.** Any member can start a full-screen voice or video call alone. Other members join when ready. The layout adapts to one through six participants.
+- **During a call.** Mute your microphone, switch the camera on or off, minimize the call to chat or leave. Closing the room or reaching its expiry ends the call.
+
+Quick Delivery does not record calls. WebRTC connections can reveal your IP address to other participants. In a six-person call, each browser can send media to five peers in a mesh. Switch off video if upload bandwidth is limited. See [STUN and TURN](#stun-and-turn) for networks that block direct connections.
 
 ## Default limits
 
@@ -59,11 +71,12 @@ A new state volume starts with these limits. A reused database can override some
 | --- | --- | --- |
 | Relay uploads | **40 MB per file**, **80 MB per room** | Pending uploads reserve space. Remove old files, wait for expiry or use direct transfer. |
 | Relay retention | Up to **10 minutes** after upload | Files disappear earlier if the room closes. |
-| Relay speed | **1 MB/s** in each direction, shared across the site | A 40 MB file takes about 40 seconds each way at the full rate. Downloads have 3 slots, one per browser, and a queue of 128. Uploads use no download slots. |
 | Direct transfer | **40 MB per file** when the receiver buffers in memory | A browser that can stream to disk with `showSaveFilePicker` can receive larger files. Both devices must stay connected. |
 | Rooms | 10 minutes by default, adjustable from 1 to 60 | An empty room closes after 5 minutes. Each browser can own one active room. The creator's place stays reserved while offline. |
 | Site storage | 20 GB across files, reserved uploads and chat | The relay filesystem must also keep 5 GB of free space. |
-| Monthly relay traffic | **2 TB**, resets on the 4th at 00:00 UTC+8 | At 80%, the relay limits drop to **5 MB per file** and **10 MB per room**. At exhaustion the service closes active rooms and pauses creation until reset. |
+| Monthly relay traffic | **2 TB**, resets on the 1st at 00:00 UTC+8 | At 80%, the relay limits drop to **5 MB per file** and **10 MB per room**. At 100%, the service closes all active rooms, including direct rooms, and blocks new rooms until reset. |
+
+Relay speed depends on the network and server capacity. File size, storage and request limits still apply.
 
 An upload of 10 MB followed by one complete download counts as about 20 MB. The service reserves twice the file size on upload request. Previews, retries and repeated downloads can add traffic. Your hosting provider may measure usage differently.
 
@@ -80,11 +93,27 @@ An upload of 10 MB followed by one complete download counts as about 20 MB. The 
 
 </details>
 
+## Monthly traffic settings
+
+Set the following values in the private `.env` file beside [compose.yaml](compose.yaml). With `docker run`, pass each setting as `-e NAME=value` before the image name. Both settings apply to new and existing state volumes.
+
+```dotenv
+APP_MONTHLY_TRAFFIC_GB=2000
+APP_TRAFFIC_RESET_DAY=1
+```
+
+- `APP_MONTHLY_TRAFFIC_GB` counts relay uploads and downloads together. Enter a whole number from 1 to 9,000,000 in decimal GB. With `500`, the relay limits drop at 400 GB. At 500 GB, all rooms close and new rooms stay blocked until reset. Direct file transfers and calls do not count toward this budget.
+- `APP_TRAFFIC_RESET_DAY` accepts 1 through 31. The reset runs at midnight UTC+8. A day beyond the end of a month falls on that month's last day.
+
+**Upgrading or changing the quota.** Finish transfers and calls, [back up the state directory](#storage-and-backups) and keep the same volume mounts. Update the Compose file and image together. Run `docker compose config --quiet` and `docker compose up -d --wait app` after pulling or building the image. A plain container restart does not reload environment changes.
+
+The service counts existing usage against the new budget. If you set the budget at or below current usage, new rooms stay blocked until reset. Changing the reset day keeps current usage until the next configured reset and preserves previous cycles. The default reset day changes from the 4th to the 1st on upgrade. Set `APP_TRAFFIC_RESET_DAY=4` to keep the old schedule.
+
 ## Small servers and NAS devices
 
 Use the prebuilt image to avoid compiling on a small machine. There is no separate database, Go or Node.js service to run.
 
-- **CPU and memory.** Small two-client tests with a 0.5 CPU limit and 256 MiB of container memory covered chat, relay and direct transfer. ARM64 was tested under emulation. Allow extra resources for the OS and Docker. These tests do not establish peak capacity.
+- **CPU and memory.** Allow room for Docker and the OS. Check CPU, memory and network usage under your expected load. Group video also uses each participant's device and uplink.
 - **Disk.** Leave 5 GB free plus space for the files being uploaded. The service does not preallocate 20 GB. Direct transfer saves relay disk space.
 - **Runtime.** Compose caps memory at 256 MiB and processes at 100. The Go runtime targets 160 MiB. There is no default CPU cap. Watch usage with `docker stats`. Run one instance per dataset.
 
@@ -97,7 +126,7 @@ git clone https://github.com/zhsi7/quick-delivery.git transfer
 cd transfer
 ```
 
-**Run the published image.** Copy [.env.example](.env.example) to `.env`. Set `APP_IMAGE=wkcv5/quick-delivery:1.0.0`. The Compose file disables automatic pulls, so pull the image explicitly.
+**Run the published image.** Copy [.env.example](.env.example) to `.env`. Set `APP_IMAGE=wkcv5/quick-delivery:1.1.0`. The Compose file disables automatic pulls, so pull the image explicitly.
 
 ```sh
 docker compose config --quiet
@@ -165,9 +194,20 @@ New-Item -ItemType Directory -Force -Path .\data\state,.\data\relay
 | `APP_CANONICAL` | Defaults to the first origin. For production, choose a listed origin for public pages and the sitemap. |
 | `APP_TRUSTED_PROXY_IPS` | List only the IP addresses of the immediate proxies that reach the app. Check the address seen through Docker's bridge. The proxy must overwrite incoming `X-Real-IP`. |
 | `APP_SITE_DOMAIN` | Leave empty for independent sites. With exactly two direct HTTPS subdomains of a trusted parent and no explicit ports, setting the parent shares only the room creation allowance. Visitor identities remain host-specific. |
-| `APP_STUN_SERVER` | Optional public `host:port` or `[IPv6]:port` for WebRTC. The browser receives this value. Never include a URL, credentials or a key. |
 
-By default there is no external STUN server. Some firewalls and NATs prevent a direct connection even with STUN. There is no TURN fallback. If pairing fails, create a relay room and check the file size and time remaining.
+## STUN and TURN
+
+External STUN and TURN are off by default. Set these options in `.env` and recreate the container to apply them.
+
+| Setting | Purpose |
+| --- | --- |
+| `APP_STUN_SERVER` | Optional public endpoint for calls and direct files. Use `host:port` or `[IPv6]:port`. Browsers receive this value. Omit URL schemes and credentials. |
+| `APP_TURN_URLS` | Optional comma-separated TURN endpoints for calls only, such as `turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349?transport=tcp`. Replace the hosts with your own. |
+| `APP_TURN_SECRET` | Set together with `APP_TURN_URLS`. Use the same private random secret of at least 24 bytes as your coturn REST configuration. |
+
+Enable `use-auth-secret` on coturn and match its `static-auth-secret` to `APP_TURN_SECRET`. Keep the secret out of URLs, client code and version control. Only authenticated relay room members receive temporary TURN credentials. The shared secret stays on the servers. Your TURN provider may charge separately for relayed media.
+
+Direct file transfers never use TURN. If a firewall or NAT prevents pairing even with STUN, create a relay chat room to transfer the file within the relay limits.
 
 ## Development
 
@@ -176,8 +216,8 @@ The [Go server](server/) uses the standard HTTP library, `coder/websocket` and `
 | To change | Start here | Check as well |
 | --- | --- | --- |
 | File size, room storage or disk reserve | [main.go](server/main.go), [ledger.go](server/ledger.go), [relay.go](server/relay.go) | Keep the file cap within the room cap. Review `client_max_body_size` and proxy timeouts. |
-| Relay speeds, queues and slots | [ledger.go](server/ledger.go), [relay.go](server/relay.go) | Saved settings, bandwidth and queue wait times |
-| Monthly budget, reduced limits and reset schedule | [billing.go](server/billing.go) | UTC+8 period changes and existing ledgers |
+| Monthly quota and reset day | [.env.example](.env.example), [compose.yaml](compose.yaml) | Change the [environment settings](#monthly-traffic-settings) without rebuilding. |
+| Accounting and the 80% threshold | [billing.go](server/billing.go), [ledger.go](server/ledger.go) | Run [billing tests](server/billing_test.go) for changes to reservations, resets and migrations. |
 | Room size, lifetime, chat and throttling | [rooms.go](server/rooms.go) | Client options, server validation and room tests |
 | Direct saving and memory limits | [direct.ts](web/src/direct.ts), [main.ts](web/src/main.ts) | Save permissions, mobile memory use and interrupted connections |
 | Layout and translations | [index.html](web/index.html), [content.json](web/content.json), [style.css](web/src/style.css) | Use matching keys in all five languages. Update limit text and test narrow screens. |
@@ -197,6 +237,6 @@ To try a local change, start with empty test volumes, leave `APP_IMAGE` empty an
 docker compose -p transfer-dev up -d --build --wait
 ```
 
-Open [the test instance](http://127.0.0.1:18188/en/). Check the exact size limit and one byte over it, two-device transfers, recipient permissions, room cleanup and accounting after restart. Test migrations separately on a copy of the state volume. There is no admin endpoint for changing quotas. Stop the test with `docker compose -p transfer-dev down`.
+Open [the test instance](http://127.0.0.1:18188/en/). Check the exact size limit and one byte over it, two-device transfers, recipient permissions, room cleanup and accounting after restart. Test migrations separately on a copy of the state volume. Try private calls and room calls on separate devices. Verify that members opt in and that closing the room ends the call. There is no admin endpoint for changing quotas. Stop the test with `docker compose -p transfer-dev down`.
 
 Keep `.env` files, credentials, certificates, databases, user uploads, logs, backups and image archives out of version control. Retain the [MIT notice](LICENSE) when redistributing. The image includes third-party notices in `/usr/share/licenses/`.

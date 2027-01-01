@@ -3,6 +3,8 @@ import QRCode from "qrcode";
 import copy from "../content.json";
 import { DirectTransfer, type Signal } from "./direct";
 import "./style.css";
+import { Calls } from "./calls";
+import { Conference, type ConferenceEvent } from "./conference";
 
 type Locale = keyof typeof copy;
 type Label = keyof typeof copy.en;
@@ -10,7 +12,7 @@ type Member = {id:string;name:string;online:boolean};
 type ChatMessage = {from:string;name:string;to:string;text:string;at:string};
 type FileInfo = {id:string;name:string;size:number;from:string;to:string;expires:string;at:string;fromName:string};
 type RelayStorage = {used:number;remaining:number;limit:number;fileLimit:number};
-type Room = {relayStorage?:RelayStorage;id:string;member:string;owner:string;creator:string;code:string;direct:boolean;expires:string;now:string;members:Member[];contacts:Record<string,string>;chatRevision:number;messages:ChatMessage[];files:FileInfo[]};
+type Room = {iceServers?:RTCIceServer[];relayStorage?:RelayStorage;id:string;member:string;owner:string;creator:string;code:string;direct:boolean;expires:string;now:string;members:Member[];contacts:Record<string,string>;chatRevision:number;messages:ChatMessage[];files:FileInfo[]};
 
 const languageNames: Record<Locale,string> = {zh:"中文",en:"English",fr:"Français",ru:"Русский",ja:"日本語"};
 const accentNames = ["graphite", "copper", "olive", "brick", "amber", "berry"] as const;
@@ -506,6 +508,12 @@ class RoomPage {
  private readonly remaining=element("p","notice");
  private readonly ownerBadge=element("span","pill");
  private activePreview?:HTMLDialogElement;
+ private readonly chatDialog=element("dialog","in-call-chat");
+ private readonly chatPanel=element("div","chat-panel");
+ private calls?:Calls;
+ private conference?:Conference;
+ private readonly roomActions=element("div","room-toolbar-actions");
+ private readonly callActions=element("div","call-actions");
  private readonly peerState=element("p","connection-message");
  private readonly recipientTitle=element("h2");
  private readonly relayPolicy=element("div","relay-quota");
@@ -598,7 +606,7 @@ class RoomPage {
    if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)this.shared.close();
   });
   const top=element("div","workspace-title room-toolbar");
-  const topActions=element("div","room-toolbar-actions");
+  const topActions=this.roomActions;
   topActions.append(this.detailsButton,this.inviteButton);
   top.append(heading,topActions);
   this.root.append(top,this.shared);
@@ -637,6 +645,18 @@ class RoomPage {
   if(!this.shared.open)this.shared.showModal();
  }
 
+ private chatButton(){
+  const label={en:"Chat",zh:"聊天",fr:"Chat",ru:"Чат",ja:"チャット"}[locale];
+  const trigger=button(label,"open-call-chat",()=>{
+   if(this.roomClosed||this.chatDialog.open)return;
+   this.chatDialog.append(this.chatPanel);
+   this.chatDialog.showModal();
+   this.messages.scrollTop=this.messages.scrollHeight;
+   if(!this.draft.disabled)this.draft.focus({preventScroll:true});
+  });
+  trigger.setAttribute("aria-haspopup","dialog");
+  return trigger;
+ }
  private buildChat(){
   const compose=element("form","chat-composer");
   this.draft.rows=4;
@@ -682,7 +702,7 @@ class RoomPage {
   const header=element("div","conversation-heading");
   const name=element("div");name.append(this.recipientTitle,this.peerState);
   this.buildRelayQuota();
-  header.append(name,this.relayPolicy);
+  header.append(name,this.callActions,this.relayPolicy);
   this.peerState.className="muted";
   this.messages.setAttribute("role","log");
   this.messages.setAttribute("aria-label",t("chatTitle"));
@@ -695,9 +715,18 @@ class RoomPage {
    event.preventDefault();
    this.stageFiles(Array.from(event.dataTransfer.files));
   };
-  const panel=element("div","chat-panel");
-  panel.append(side,body);
-  this.root.append(panel);
+  this.chatPanel.append(side,body);
+  const close=button(t("closePreview"),"button secondary",()=>this.chatDialog.close());
+  const bar=element("div","drawer-header");
+  const title=element("h2","",t("chatTitle"));
+  title.id="in-call-title";
+  bar.append(title,close);
+  this.chatDialog.setAttribute("aria-labelledby",title.id);
+  this.chatDialog.append(bar);
+  this.chatDialog.onclose=()=>{
+   if(!this.roomClosed)this.root.append(this.chatPanel);
+  };
+  this.root.append(this.chatPanel,this.chatDialog);
  }
 
  private buildRelayQuota(){
@@ -781,6 +810,9 @@ class RoomPage {
   this.inviteCode="";
   clearTimeout(this.socketTimer);
   this.stopProbe();
+  this.chatDialog.close();
+  this.conference?.destroy();
+  this.calls?.destroy();
   this.socket?.close();
   this.closeRoom.hidden=true;
   this.ownerBadge.hidden=true;
@@ -825,6 +857,20 @@ class RoomPage {
    this.deadlineTimer=window.setTimeout(()=>this.endRoom("expired"),left);
    if(next.direct!==this.direct){location.replace(roomPath(next));return;}
    this.room={...next,messages:next.messages??this.room?.messages??[]};
+   if(!this.direct&&!this.calls){
+    const signal=(data:object)=>{
+     if(this.socket?.readyState!==WebSocket.OPEN)return false;
+     this.socket.send(JSON.stringify(data));
+     return true;
+    };
+    const servers=next.iceServers??[];
+    const calls=new Calls(locale,signal,servers,()=>this.conference?.busy??false,this.chatButton());
+    this.calls=calls;
+    this.conference=new Conference(locale,next.member,servers,signal,()=>calls.busy,text=>this.error(text),this.chatButton());
+    this.roomActions.prepend(this.conference.controls);
+    this.callActions.append(calls.controls);
+    window.addEventListener("pagehide",()=>{this.conference?.disconnect();this.socket?.close();},{once:true});
+   }
    if(next.relayStorage)this.renderRelayQuota(next.relayStorage);
    this.render();
   }catch(e){
@@ -874,6 +920,8 @@ class RoomPage {
    if(!members.length)this.members.append(note(t("waiting")));
   }
   const selected=names.get(this.recipient);
+  this.calls?.update(selected,this.socket?.readyState===WebSocket.OPEN);
+  this.conference?.update(this.socket?.readyState===WebSocket.OPEN);
   this.recipientTitle.textContent=this.direct?t("peerDevice"):selected?.name??t("choosePeer");
   if(!this.direct)this.peerState.textContent=t(!selected?"chooseConversation":selected.online?"chatOnline":"chatOffline");
   this.renderRoomDetails(room);
@@ -1142,11 +1190,13 @@ class RoomPage {
   url.searchParams.set("room",this.id);
   const ws=new WebSocket(url);
   this.socket=ws;
-  ws.onopen=()=>{if(this.direct)this.checkDirect();};
+  ws.onopen=()=>{if(this.direct)this.checkDirect();else if(this.room&&!this.roomClosed)this.render();};
   ws.onmessage=event=>{
    if(this.roomClosed)return;
-   let data:{type:string;from:string;pair:string;probe?:boolean;data:Signal};
+   let data:ConferenceEvent|{type:"state"|"closed"|"call"|"pairEnded"|"signal";from:string;pair:string;probe?:boolean;data:Signal};
    try{data=JSON.parse(event.data);}catch{return;}
+   if(data.type==="conference"){this.conference?.receive(data);return;}
+   if(data.type==="call"){this.calls?.receive(data);return;}
    if(data.type==="state"||data.type==="closed"){void this.refresh();return;}
    if(data.type==="pairEnded"){
     if(data.pair===this.probeID){
@@ -1174,7 +1224,10 @@ class RoomPage {
    this.signaling.set(data.pair,next);
   };
   ws.onclose=()=>{
-   if(this.roomClosed)return;
+   if(this.roomClosed||ws!==this.socket)return;
+   this.conference?.disconnect();
+   this.calls?.disconnect();
+   this.calls?.update(undefined,false);
    void this.refresh();
    if(this.direct){
     this.stopProbe();
@@ -1350,16 +1403,6 @@ class RoomPage {
    if(!controller.signal.aborted){row.msg.textContent=errorText(e);if(id)void api("/api/jobs/"+id,"DELETE").catch(()=>undefined);}
   }finally{cancel.remove();}
  }
- private async awaitDownloadSlot(id:string,row:ReturnType<RoomPage["task"]>,signal:AbortSignal){
-  for(;;){
-   if(signal.aborted)throw new ApiError("cancelled");
-   const state=await api<{state:string;reason:string;position:number}>("/api/jobs/"+id);
-   if(state.state==="ready")return;
-   if(state.state!=="queued")throw new ApiError(state.reason||"expired");
-   row.msg.textContent=t("queuePos")+" · "+state.position;
-   await wait(600,signal);
-  }
- }
  private upload(id:string,file:File,row:ReturnType<RoomPage["task"]>,signal:AbortSignal){
   return new Promise<void>((resolve,reject)=>{
    const xhr=new XMLHttpRequest();xhr.open("PUT","/api/jobs/"+id+"/upload");
@@ -1403,7 +1446,7 @@ class RoomPage {
   row.actions.append(cancel);
   try{
    id=(await api<{id:string}>("/api/files/"+file.id+"/download","POST")).id;
-   await this.awaitDownloadSlot(id,row,controller.signal);
+   if(controller.signal.aborted){await api("/api/jobs/"+id,"DELETE");return;}
    const address="/api/jobs/"+id+"/download";
    if(previewMime){
     const response=await fetch(address,{signal:controller.signal,cache:"no-store"});

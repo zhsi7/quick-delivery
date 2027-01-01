@@ -60,8 +60,10 @@ COPY --from=frontend /web-notices.txt /usr/share/licenses/web-notices.txt
 COPY --from=backend /out/go-notices.txt /usr/share/licenses/go-notices.txt
 COPY --from=backend /out/server /app/server
 LABEL org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.title="File transfer" \
-      org.opencontainers.image.description="Guest-only device transfers and temporary chat"
+      org.opencontainers.image.source="https://github.com/zhsi7/quick-delivery" \
+      org.opencontainers.image.title="Quick Delivery" \
+      org.opencontainers.image.version="1.1.0" \
+      org.opencontainers.image.description="Guest file transfers, private chat and WebRTC audio and video calls"
 ENV APP_PORT=18088 APP_DATA_PERMISSIONS=private APP_DATA=/data APP_LISTEN=:8080 GOMEMLIMIT=160MiB
 USER 10001:10001
 EXPOSE 8080/tcp

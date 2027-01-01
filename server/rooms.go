@@ -30,6 +30,7 @@ type member struct {
 	seen, joined      time.Time
 	chatRevision      uint64
 	left              bool
+	call              *call
 }
 type room struct {
 	id, code, owner              string
@@ -42,6 +43,7 @@ type room struct {
 	created, expires, empty      time.Time
 	messages                     []message
 	chatBytes                    int
+	conference                   *conference
 }
 type peer struct {
 	room, a, b string
@@ -57,6 +59,8 @@ type message struct {
 	At   time.Time `json:"at"`
 }
 type notice struct {
+	To    string          `json:"to,omitempty"`
+	Name  string          `json:"name,omitempty"`
 	Type  string          `json:"type"`
 	From  string          `json:"from,omitempty"`
 	Pair  string          `json:"pair,omitempty"`
@@ -525,6 +529,7 @@ func (a *app) roomState(w http.ResponseWriter, r *http.Request) {
 	state := map[string]any{"id": room.id, "member": m.id, "owner": room.owner, "creator": room.creator, "code": room.code, "direct": room.direct, "expires": room.expires, "now": now, "members": members, "files": files, "chatRevision": m.chatRevision, "contacts": contacts}
 	if !room.direct {
 		state["relayStorage"] = a.relayStorage(room.id)
+		state["iceServers"] = a.callServers(room, m)
 	}
 	if room.direct {
 		state["messages"] = []message{}
@@ -572,6 +577,8 @@ func (a *app) leaveRoom(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	m.left = true
+	a.finishCall(m.call, "end")
+	a.leaveConference(room, m.id, nil)
 	for id, pair := range a.links {
 		if pair.room == room.id && (pair.a == m.id || pair.b == m.id) {
 			a.endDirectPair(id)
@@ -585,7 +592,7 @@ func (a *app) leaveRoom(w http.ResponseWriter, r *http.Request) {
 			a.stopJob(task, "forbidden")
 		}
 	}
-	a.schedule(now)
+	a.enforceTraffic(now)
 	if room.count(now) == 0 {
 		room.empty = now
 	}
@@ -614,6 +621,7 @@ func (a *app) destroyRoom(id string) bool {
 		return false
 	}
 	delete(a.rooms, id)
+	room.conference = nil
 	for pairID, pair := range a.links {
 		if pair.room == id {
 			a.endDirectPair(pairID)
@@ -765,7 +773,11 @@ func (a *app) socket(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(48 * 1024)
 	ctx, cancel := context.WithDeadline(r.Context(), room.expires)
 	defer cancel()
-	messages := make(chan []byte, 32)
+	queueSize := 32
+	if !room.direct {
+		queueSize = 128 // A six-person call can deliver ICE candidates from five peers at once.
+	}
+	messages := make(chan []byte, queueSize)
 	a.mu.Lock()
 	if a.rooms[room.id] != room || !room.active(time.Now()) || !validMember() || len(a.live[m.id]) >= 4 {
 		a.mu.Unlock()
@@ -775,6 +787,9 @@ func (a *app) socket(w http.ResponseWriter, r *http.Request) {
 		a.live[m.id] = map[chan []byte]roomSocket{}
 	}
 	a.live[m.id][messages] = roomSocket{cancel: cancel}
+	if c := room.conference; c != nil {
+		c.sendState(messages)
+	}
 	for _, pair := range a.links {
 		if pair.room == room.id && pair.expires.After(time.Now()) {
 			queued := pair.pending[m.id]
@@ -792,6 +807,10 @@ func (a *app) socket(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		a.mu.Lock()
 		delete(a.live[m.id], messages)
+		a.leaveConference(room, m.id, messages)
+		if c := m.call; c != nil && (c.outgoing == messages || c.incoming == messages || len(a.live[m.id]) == 0) {
+			a.finishCall(c, "end")
+		}
 		if len(a.live[m.id]) == 0 {
 			delete(a.live, m.id)
 		}
@@ -846,7 +865,44 @@ func (a *app) socket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var msg notice
-		if !room.direct || kind != websocket.MessageText || json.Unmarshal(body, &msg) != nil || msg.Type != "signal" || !validOpaque(msg.Pair, 16) || len(msg.Data) > 12*1024 || !validSignal(msg.Data) {
+		if kind != websocket.MessageText || json.Unmarshal(body, &msg) != nil {
+			return
+		}
+		if !room.direct && msg.Type == "conference" {
+			d, ok := parseConference(msg)
+			if !ok {
+				return
+			}
+			key, limit := "conference:"+m.id, callSignalsPerMinute
+			if d.Kind == "ice" {
+				key, limit = "conference-ice:"+m.id, callSignalsPerMinute*(room.limit()-1)
+			}
+			a.mu.Lock()
+			now := time.Now()
+			if a.rooms[room.id] != room || !room.active(now) || !validMember() || ctx.Err() != nil || !a.allow(key, limit, time.Minute) {
+				a.mu.Unlock()
+				return
+			}
+			a.handleConference(room, m, messages, msg, d, now)
+			a.mu.Unlock()
+			continue
+		}
+		if !room.direct && msg.Type == "call" {
+			d, ok := parseCall(msg.Data)
+			if !ok || !validOpaque(msg.Pair, 16) || !validOpaque(msg.To, 12) {
+				return
+			}
+			a.mu.Lock()
+			now := time.Now()
+			if a.rooms[room.id] != room || !room.active(now) || !validMember() || !a.allow("call:"+m.id, callSignalsPerMinute, time.Minute) {
+				a.mu.Unlock()
+				return
+			}
+			a.handleCall(room, m, messages, msg, d, now)
+			a.mu.Unlock()
+			continue
+		}
+		if !room.direct || msg.Type != "signal" || !validOpaque(msg.Pair, 16) || len(msg.Data) > 12*1024 || !validSignal(msg.Data) {
 			return
 		}
 		a.mu.Lock()
@@ -915,7 +971,7 @@ func (a *app) directStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.links[id] = &peer{room: room.id, a: m.id, b: target.id, expires: room.expires}
-	task := &job{id: id, room: room.id, actor: m.id, browser: m.browser, to: target.id, kind: "direct", state: "pending", name: cleanFileName(body.Name), size: body.Size, created: time.Now(), until: room.expires}
+	task := &job{id: id, room: room.id, actor: m.id, browser: m.browser, to: target.id, kind: "direct", state: "pending", name: cleanFileName(body.Name), size: body.Size, until: room.expires}
 	a.jobs[id] = task
 	reply(w, 201, map[string]string{"id": id})
 }
@@ -946,6 +1002,11 @@ func (a *app) sweep(now time.Time) {
 		if !room.expires.After(now) {
 			a.destroyRoom(id)
 			continue
+		}
+		for _, m := range room.members {
+			if c := m.call; c != nil && !now.Before(c.deadline) {
+				a.finishCall(c, "timeout")
+			}
 		}
 		if room.count(now) == 0 {
 			if room.empty.IsZero() {
@@ -984,5 +1045,5 @@ func (a *app) sweep(now time.Time) {
 			}
 		}
 	}
-	a.schedule(now)
+	a.enforceTraffic(now)
 }

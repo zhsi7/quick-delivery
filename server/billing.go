@@ -14,6 +14,7 @@ const monthlyTrafficLimit int64 = 2_000 * gb
 var billingZone = time.FixedZone("UTC+8", 8*60*60)
 
 type billingPolicy struct {
+	Limit          int64  `json:"limit"`
 	ResetDay       int    `json:"resetDay"`
 	ResetTime      string `json:"resetTime"`
 	ReduceAt       int    `json:"reduceAt"`
@@ -22,7 +23,21 @@ type billingPolicy struct {
 }
 
 func defaultBillingPolicy() billingPolicy {
-	return billingPolicy{ResetDay: 4, ResetTime: "00:00", ReduceAt: 80, ReducedFileMax: 5 * mb, ReducedRoomMax: 10 * mb}
+	return billingPolicy{Limit: monthlyTrafficLimit, ResetDay: 1, ResetTime: "00:00", ReduceAt: 80, ReducedFileMax: 5 * mb, ReducedRoomMax: 10 * mb}
+}
+
+func configuredBillingPolicy() (billingPolicy, error) {
+	p := defaultBillingPolicy()
+	limit, err := strconv.ParseUint(env("APP_MONTHLY_TRAFFIC_GB", strconv.FormatInt(p.Limit/gb, 10)), 10, 32)
+	if err != nil || limit < 1 || limit > 9_000_000 {
+		return p, errors.New("APP_MONTHLY_TRAFFIC_GB must be an integer between 1 and 9000000")
+	}
+	day, err := strconv.ParseUint(env("APP_TRAFFIC_RESET_DAY", strconv.Itoa(p.ResetDay)), 10, 8)
+	if err != nil || day < 1 || day > 31 {
+		return p, errors.New("APP_TRAFFIC_RESET_DAY must be an integer between 1 and 31")
+	}
+	p.Limit, p.ResetDay = int64(limit)*gb, int(day)
+	return p, nil
 }
 
 func (p billingPolicy) valid() bool {
@@ -51,35 +66,22 @@ func (p billingPolicy) period(now time.Time) (start, reset time.Time) {
 // A schedule change carries the active ledger forward to its next reset.
 // A new key series after that reset prevents reusing any earlier month's ledger.
 type billingTransition struct {
+	ResetDay   int       `json:"resetDay"`
 	CurrentKey string    `json:"currentKey"`
 	ResetAt    time.Time `json:"resetAt"`
 	Generation int64     `json:"generation"`
 }
 
-func (a *app) billingWindow(now time.Time) (string, time.Time) {
-	transition := a.billingTransition
+func (p billingPolicy) window(transition billingTransition, now time.Time) (string, time.Time) {
 	if transition.Generation != 0 && now.Before(transition.ResetAt) {
 		return transition.CurrentKey, transition.ResetAt
 	}
-	start, reset := a.config.Billing.period(now)
+	start, reset := p.period(now)
 	key := billingKey(start)
 	if transition.Generation != 0 {
 		key += ":" + strconv.FormatInt(transition.Generation, 10)
 	}
 	return key, reset
-}
-
-func (a *app) loadBillingTransition() error {
-	var raw string
-	err := a.db.QueryRow("SELECT value FROM preferences WHERE name='traffic_schedule'").Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		a.billingTransition = billingTransition{}
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal([]byte(raw), &a.billingTransition)
 }
 
 func billingKey(start time.Time) string { return "cycle:" + start.Format("2006-01") }
@@ -92,27 +94,56 @@ func (a *app) migrateBilling(now time.Time) error {
 		return err
 	}
 	defer tx.Rollback()
-	var version string
-	err = tx.QueryRow("SELECT value FROM preferences WHERE name='traffic_cycle_v1'").Scan(&version)
-	if err == nil {
-		return nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	p := a.config.Billing
+	var migrated bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM preferences WHERE name='traffic_cycle_v1')").Scan(&migrated); err != nil {
 		return err
 	}
-	start, _ := defaultBillingPolicy().period(now)
-	if _, err = tx.Exec(`INSERT OR IGNORE INTO traffic(period,used,reserved)
-		SELECT ?, COALESCE(SUM(used+reserved),0), 0 FROM traffic
-		WHERE length(period)=10 AND period>=? AND period<=?`,
-		billingKey(start), start.UTC().Format("2006-01-02"), now.UTC().Format("2006-01-02")); err != nil {
+	transition := billingTransition{ResetDay: p.ResetDay}
+	if !migrated {
+		start, _ := p.period(now)
+		if _, err = tx.Exec(`INSERT OR IGNORE INTO traffic(period,used,reserved)
+			SELECT ?, COALESCE(SUM(used+reserved),0), 0 FROM traffic
+			WHERE length(period)=10 AND period>=? AND period<=?`,
+			billingKey(start), start.UTC().Format("2006-01-02"), now.UTC().Format("2006-01-02")); err != nil {
+			return err
+		}
+		if _, err = tx.Exec("INSERT INTO preferences(name,value) VALUES('traffic_cycle_v1','1')"); err != nil {
+			return err
+		}
+	} else {
+		// Previous releases always used day 4, even on volumes with older saved settings.
+		transition.ResetDay = 4
+		var raw string
+		err = tx.QueryRow("SELECT value FROM preferences WHERE name='traffic_schedule'").Scan(&raw)
+		if err == nil {
+			if err := json.Unmarshal([]byte(raw), &transition); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if transition.ResetDay != p.ResetDay {
+			previous := p
+			previous.ResetDay = transition.ResetDay
+			transition.CurrentKey, _ = previous.window(transition, now)
+			_, transition.ResetAt = p.period(now)
+			transition.ResetDay = p.ResetDay
+			transition.Generation++
+		}
+	}
+	raw, err := json.Marshal(transition)
+	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec("INSERT INTO preferences(name,value) VALUES('traffic_cycle_v1','1')"); err != nil {
+	if _, err = tx.Exec(`INSERT INTO preferences(name,value) VALUES('traffic_schedule',?)
+		ON CONFLICT(name) DO UPDATE SET value=excluded.value WHERE value != excluded.value`, string(raw)); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
 		return err
 	}
+	a.billingTransition = transition
 	return nil
 }
 
@@ -129,9 +160,10 @@ type monthlyTraffic struct {
 }
 
 func (a *app) monthlyTraffic(now time.Time) (monthlyTraffic, error) {
-	key, reset := a.billingWindow(now)
+	rule := a.config.Billing
+	key, reset := rule.window(a.billingTransition, now)
 	use, err := a.quotaUse(key)
-	limit, rule := monthlyTrafficLimit, a.config.Billing
+	limit := rule.Limit
 	fileMax, roomMax := a.reducedRelayLimits()
 	return monthlyTraffic{
 		quotaUse: use, Limit: limit, ResetAt: reset, Remaining: max(0, limit-use.Used-use.Reserved),

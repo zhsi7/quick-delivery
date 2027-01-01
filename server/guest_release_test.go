@@ -47,9 +47,8 @@ func TestInviteCodeCollisionAndRelease(t *testing.T) {
 	}
 }
 
-func TestConcurrentUploadsIgnoreDownloadSlotsAndEnforceRoomReservations(t *testing.T) {
+func TestConcurrentUploadsEnforceRoomReservations(t *testing.T) {
 	a, newClient := fixture(t)
-	a.config.Slots = 1
 	host, guest := newClient("one.test"), newClient("two.test")
 	room := host.json(t, "POST", "/api/rooms", map[string]string{"name": "one", "password": testRoomPassword}, 201)
 	joined := guest.json(t, "POST", "/api/join", map[string]any{"name": "two", "code": room["code"], "password": testRoomPassword}, 200)
@@ -59,10 +58,10 @@ func TestConcurrentUploadsIgnoreDownloadSlotsAndEnforceRoomReservations(t *testi
 	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &file) != nil || file.ID == "" {
 		t.Fatalf("upload failed: %d", w.Code)
 	}
-	for _, state := range []string{"ready", "queued"} {
+	for range 2 {
 		response := guest.json(t, "POST", "/api/files/"+file.ID+"/download", nil, 202)
-		if a.jobs[response["id"].(string)].state != state {
-			t.Fatal("download limit no longer enforced")
+		if response["state"] != "ready" {
+			t.Fatal("same-browser downloads should both be ready", response)
 		}
 	}
 	// Same browser, different HTTP requests. Exactly four reservations fit.
@@ -96,13 +95,13 @@ func TestConcurrentUploadsIgnoreDownloadSlotsAndEnforceRoomReservations(t *testi
 			t.Fatalf("unexpected upload result: %+v", next)
 		}
 	}
-	if len(ids) != 4 || a.storage() != 4*mb+1 || a.usage().Month != 8*mb+2 || a.queuedDownloads() != 1 {
+	if len(ids) != 4 || a.storage() != 4*mb+1 || a.usage().Month != 8*mb+3 {
 		t.Fatalf("invalid concurrent reservations, %d accepted, storage=%d traffic=%d", len(ids), a.storage(), a.usage().Month)
 	}
 	for _, id := range ids {
 		guest.json(t, "DELETE", "/api/jobs/"+id, nil, 200)
 	}
-	if a.storage() != 1 || a.usage().Month != 2 {
+	if a.storage() != 1 || a.usage().Month != 3 {
 		t.Fatal("cancel did not return upload reservations")
 	}
 	host.json(t, "DELETE", "/api/rooms/"+room["id"].(string), nil, 200)
@@ -115,7 +114,7 @@ func TestGuestUpgradeKeepsTrafficButRemovesOldDailyAndMonthlyLimits(t *testing.T
 	a, _ := fixture(t)
 	now := time.Now()
 	day, month := a.periods(now)
-	_, err := a.db.Exec("INSERT OR REPLACE INTO preferences(name,value) VALUES('settings',?)", `{"day":10000000000,"month":300000000000,"billing":{"resetDay":10,"reduceAt":20},"slots":2}`)
+	_, err := a.db.Exec("INSERT OR REPLACE INTO preferences(name,value) VALUES('settings',?)", `{"day":10000000000,"month":300000000000,"billing":{"resetDay":10,"reduceAt":20},"slots":0,"up":1,"down":1}`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +135,7 @@ func TestGuestUpgradeKeepsTrafficButRemovesOldDailyAndMonthlyLimits(t *testing.T
 		t.Fatal(err)
 	}
 	current, err := upgraded.monthlyTraffic(now)
-	if err != nil || current.Used != 350*gb+23 || current.Reserved != 0 || current.Limit != 2_000_000_000_000 || current.Reduced || current.Exhausted || upgraded.config.Slots != 2 || upgraded.config.Billing != defaultBillingPolicy() {
+	if err != nil || current.Used != 350*gb+23 || current.Reserved != 0 || current.Limit != 2_000_000_000_000 || current.Reduced || current.Exhausted || upgraded.config.Billing != defaultBillingPolicy() {
 		t.Fatalf("legacy limits overridden incorrectly: %+v %v", current, err)
 	}
 	credit, err := upgraded.reserve(2 * mb)
@@ -155,7 +154,7 @@ func TestGuestUpgradeKeepsTrafficButRemovesOldDailyAndMonthlyLimits(t *testing.T
 	}
 	fresh, err := upgraded.monthlyTraffic(current.ResetAt)
 	reset := current.ResetAt.In(billingZone)
-	if err != nil || fresh.Exhausted || fresh.Reduced || fresh.Used != 0 || fresh.Remaining != monthlyTrafficLimit || reset.Day() != 4 || reset.Hour() != 0 || reset.Minute() != 0 {
+	if err != nil || fresh.Exhausted || fresh.Reduced || fresh.Used != 0 || fresh.Remaining != monthlyTrafficLimit || reset.Day() != 1 || reset.Hour() != 0 || reset.Minute() != 0 {
 		t.Fatalf("incorrect reset: %v %+v %v", reset, fresh, err)
 	}
 }
@@ -186,13 +185,13 @@ func TestRelayLeaseExpiryBeforePeriodicSweep(t *testing.T) {
 	first, second := download(), download()
 	a.jobs[first].until = time.Now().Add(-time.Second)
 	to.json(t, "GET", "/api/jobs/"+first+"/download", nil, 404)
-	if a.jobs[second].state != "ready" || a.usage().Month != 2 {
-		t.Fatal("a missed download lease must pass credit and the available slot to the next request")
+	if status := to.json(t, "GET", "/api/jobs/"+second, nil, 200); status["state"] != "ready" || a.usage().Month != 3 {
+		t.Fatal("an expired lease changed the parallel download or released the file credit")
 	}
 	a.jobs[second].until = time.Now().Add(-time.Second)
 	status := to.json(t, "GET", "/api/jobs/"+second, nil, 200)
-	if status["reason"] != "expired" || status["state"] != "failed" {
-		t.Fatal("expired reservation advertised as available")
+	if status["reason"] != "expired" || status["state"] != "failed" || a.usage().Month != 2 {
+		t.Fatal("expired parallel download did not release its separate reservation")
 	}
 	if result := to.call("GET", "/api/jobs/"+download()+"/download", nil); result.Code != 200 || result.Body.String() != "x" || a.usage().Month != 2 {
 		t.Fatal("fresh request could not use the existing file credit")

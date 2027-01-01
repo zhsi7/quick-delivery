@@ -33,6 +33,7 @@ const (
 
 type app struct {
 	browserKey        [32]byte
+	turn              *turnConfig
 	mu                sync.Mutex
 	db                *sql.DB
 	data              string
@@ -186,6 +187,10 @@ func newApp() (*app, error) {
 	if _, err = rand.Read(a.browserKey[:]); err != nil {
 		return nil, err
 	}
+	a.turn, err = loadTURN()
+	if err != nil {
+		return nil, err
+	}
 	proxies, err := loadTrustedProxies()
 	if err != nil {
 		return nil, err
@@ -269,7 +274,11 @@ func (a *app) routes() http.Handler {
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+		policy := "camera=(), microphone=(), geolocation=(), payment=()"
+		if strings.HasPrefix(r.URL.Path, "/room/") {
+			policy = "camera=(self), microphone=(self), geolocation=(), payment=()"
+		}
+		w.Header().Set("Permissions-Policy", policy)
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")

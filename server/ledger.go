@@ -12,10 +12,7 @@ var errBandwidth = errors.New("bandwidth")
 type settings struct {
 	Paused        bool          `json:"paused"`
 	DirectEnabled bool          `json:"directEnabled"`
-	Up            int64         `json:"up"`
-	Down          int64         `json:"down"`
-	Billing       billingPolicy `json:"-"`     // Fixed policy, including when upgrading an older volume.
-	Slots         int           `json:"slots"` // Downloads only. Preserve the SQLite settings key.
+	Billing       billingPolicy `json:"-"` // Deployment settings override legacy SQLite values.
 	FileMax       int64         `json:"fileMax"`
 	// Keep the existing settings key so persisted SQLite settings still load.
 	RoomStorageMax int64 `json:"browserMax"`
@@ -42,10 +39,14 @@ func (a *app) initDB() error {
 	if err != nil {
 		return err
 	}
+	billing, err := configuredBillingPolicy()
+	if err != nil {
+		return err
+	}
 	a.config = settings{
-		DirectEnabled: true, Up: mb, Down: mb,
-		Billing: defaultBillingPolicy(), Slots: 3,
-		FileMax: fileLimit, RoomStorageMax: roomStorageLimit, StorageMax: totalLimit, FileMinutes: 10,
+		DirectEnabled: true,
+		Billing:       billing,
+		FileMax:       fileLimit, RoomStorageMax: roomStorageLimit, StorageMax: totalLimit, FileMinutes: 10,
 	}
 	// Honor limits when reusing a volume. No HTTP endpoint writes configuration.
 	var raw string
@@ -58,16 +59,12 @@ func (a *app) initDB() error {
 		return err
 	}
 	c := a.config
-	if !c.Billing.valid() || c.Up < 64*1024 || c.Up > 100*mb || c.Down < 64*1024 || c.Down > 100*mb ||
-		c.Slots < 1 || c.Slots > 12 || c.FileMax < mb || c.FileMax > fileLimit ||
+	if !c.Billing.valid() || c.FileMax < mb || c.FileMax > fileLimit ||
 		c.RoomStorageMax < c.FileMax || c.RoomStorageMax > roomStorageLimit ||
 		c.StorageMax < c.RoomStorageMax || c.StorageMax > totalLimit || c.FileMinutes < 1 || c.FileMinutes > 10 {
 		return errors.New("invalid saved transfer limits")
 	}
-	if err := a.migrateBilling(time.Now()); err != nil {
-		return err
-	}
-	return a.loadBillingTransition()
+	return a.migrateBilling(time.Now())
 }
 
 type quotaUse struct {
@@ -85,7 +82,7 @@ func (a *app) quotaUse(period string) (quotaUse, error) {
 }
 
 func (a *app) periods(now time.Time) (string, string) {
-	key, _ := a.billingWindow(now)
+	key, _ := a.config.Billing.window(a.billingTransition, now)
 	return now.UTC().Format("2006-01-02"), key
 }
 func (a *app) usage() quota {
@@ -108,7 +105,7 @@ func (a *app) reserve(size int64) (reservation, error) {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return r, err
 	}
-	if size > monthlyTrafficLimit-committed {
+	if size > a.config.Billing.Limit-committed {
 		return r, errBandwidth
 	}
 	// Daily buckets are kept for accounting only. They never block a transfer.
