@@ -2,7 +2,7 @@
 
 ## 1.11.0 · 2027-01-01
 
-> Supersedes `1.1.0`. The `1.1.0` tag and release are withdrawn in favor of `1.11`.
+> Supersedes `1.1.0`. The `1.1.0` tag and release are withdrawn in favor of `1.11.0`.
 
 ### English
 
