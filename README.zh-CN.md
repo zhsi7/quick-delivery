@@ -19,8 +19,6 @@
 
 ## 快速启动
 
-演示:https://transfer.13146780.xyz/
-
 在已安装 Docker 的主机上用 Bash 执行以下命令。镜像支持 Linux `amd64` 和 `arm64`。Windows 请使用 Docker Desktop 的 Linux 容器模式。
 
 ```sh
