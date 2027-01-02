@@ -19,8 +19,6 @@ One Linux container serves the web UI and runs the Go backend with embedded SQLi
 
 ## Quick start
 
-Demo:https://transfer.13146780.xyz/
-
 Run these commands in a Bash shell on a host with Docker. The image supports Linux `amd64` and `arm64`. On Windows, use Docker Desktop in Linux container mode.
 
 ```sh
